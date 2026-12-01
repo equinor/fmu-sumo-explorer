@@ -47,7 +47,7 @@ jobs:
               raise SystemExit(f"fmu-sumo must pin fmu-sumo-explorer=={explorer_version}")
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pypi-distributions
           path: dist/
