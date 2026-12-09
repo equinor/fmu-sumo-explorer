@@ -14,10 +14,19 @@ class Ensemble(Document, SearchContext):
     ):
         assert blob is None
         Document.__init__(self, metadata)
+        eq = {
+            k: v
+            for k, v in {
+                "fmu.case.uuid": self.caseuuid,
+                "fmu.ensemble.name": self.ensemblename,
+            }.items()
+            if v is not None
+        }
         SearchContext.__init__(
             self,
             sumo,
             must=[{"term": {"fmu.ensemble.uuid.keyword": self.uuid}}],
+            eq=eq,
         )
 
     def __str__(self):

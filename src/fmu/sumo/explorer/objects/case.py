@@ -43,8 +43,16 @@ class Case(Document, SearchContext):
 
     def __init__(self, sumo: SumoClient, metadata: dict):
         Document.__init__(self, metadata)
+        eq = {
+            k: v
+            for k, v in {"fmu.case.uuid": self.uuid}.items()
+            if v is not None
+        }
         SearchContext.__init__(
-            self, sumo, must=[{"term": {"fmu.case.uuid.keyword": self.uuid}}]
+            self,
+            sumo,
+            must=[{"term": {"fmu.case.uuid.keyword": self.uuid}}],
+            eq=eq,
         )
         self._overview = None
         self._ensembles = None

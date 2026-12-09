@@ -2,16 +2,25 @@ from __future__ import annotations
 
 import math
 import warnings
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import UUID
 
 import deprecation
 import httpx
 
 from fmu.sumo.explorer import objects
 from fmu.sumo.explorer.cache import LRUCache
+from fmu.sumo.explorer.standard_results import (
+    IncompleteStandardResultQueryError,
+    MultipleStandardResultsError,
+    StandardResultError,
+    StandardResultNotFoundError,
+)
 
 if TYPE_CHECKING:
+    from fmu.datamodels.fmu_results import StandardResultIdentity
     from sumo.wrapper import SumoClient
 
 
@@ -170,6 +179,9 @@ _filterspec = {
     "is_observation": [_gen_filter_bool, "data.is_observation"],
     "is_prediction": [_gen_filter_bool, "data.is_prediction"],
     "standard_result": [_gen_filter_gen, "data.standard_result.name.keyword"],
+    "fluid_contact": [_gen_filter_gen, "data.fluid_contact.contact.keyword"],
+    "property_attribute": [_gen_filter_gen, "data.property.attribute.keyword"],
+    "geometry_name": [_gen_filter_gen, "data.geometry.name.keyword"],
     "entity": [_gen_filter_gen, "fmu.entity.uuid.keyword"],
     "affiliate": [_gen_filter_gen, "access.affiliate_roles.keyword"],
     "complex": [_gen_filter_complex, None],
@@ -189,6 +201,159 @@ def _gen_filters(spec):
 
 
 filters = _gen_filters(_filterspec)
+
+# Only single-valued identity/scope paths participate in strict uniqueness
+# tracking; multivalued fields like ``column`` or ``tag`` remain unrestricted.
+_TRACKED_SCALAR_PATHS: dict[str, str] = {
+    "cls": "class",
+    "uuid": "fmu.case.uuid",
+    "ensemble": "fmu.ensemble.name",
+    "realization": "fmu.realization.id",
+    "aggregation": "fmu.aggregation.operation",
+    "standard_result": "data.standard_result.name",
+    "name": "data.name",
+    "fluid_contact": "data.fluid_contact.contact",
+    "property_attribute": "data.property.attribute",
+    "geometry_name": "data.geometry.name",
+}
+
+_KWARG_FOR_PATH: dict[str, str] = {
+    path: k for k, path in _TRACKED_SCALAR_PATHS.items()
+}
+
+_ES_FIELD_FOR_KWARG: dict[str, str] = {
+    k: attr
+    for k, (gen, attr) in _filterspec.items()
+    if gen in (_gen_filter_gen, _gen_filter_stage, _gen_filter_bool)
+    and attr is not None
+} | {
+    "name": "data.name.keyword",
+    "t0": "data.time.t0.value",
+    "t1": "data.time.t1.value",
+}
+
+_DATE_KWARGS: frozenset[str] = frozenset({"t0", "t1"})
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _snapshot_filter_value(kwarg: str, value: Any) -> Any:
+    """Snapshot mutable lists and canonicalize UUIDs for tracked filter inputs."""
+    if kwarg not in _TRACKED_SCALAR_PATHS or value is None:
+        return value
+    if kwarg == "uuid":
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, list):
+            return [str(v) if isinstance(v, UUID) else v for v in value]
+    elif isinstance(value, list):
+        return list(value)
+    return value
+
+
+def _normalize_scalar(kwarg: str, value: Any) -> Any | None:
+    """Return a normalized scalar value for identity tracking, or None if non-scalar."""
+    if isinstance(value, bool):
+        return None
+    if kwarg == "realization":
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            return int(value)
+        return None
+    if kwarg == "uuid" and isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, str):
+        return str(value)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _IdentityFilterState:
+    eq: dict[str, Any] = field(default_factory=dict)
+    exists_paths: frozenset[str] = frozenset()
+    absent_paths: frozenset[str] = frozenset()
+    in_sets: dict[str, frozenset[Any]] = field(default_factory=dict)
+    conflicts: frozenset[str] = frozenset()
+
+    def updated(self, kwargs: dict[str, Any]) -> _IdentityFilterState:
+        eq = dict(self.eq)
+        exists = set(self.exists_paths)
+        absent = set(self.absent_paths)
+        in_sets = dict(self.in_sets)
+        conflicts = set(self.conflicts)
+
+        for k, v in kwargs.items():
+            if k not in _TRACKED_SCALAR_PATHS or v is None:
+                continue
+            path = _TRACKED_SCALAR_PATHS[k]
+
+            # _gen_filter_name only emits scalar term queries (no bool/list).
+            if k == "name":
+                norm = _normalize_scalar(k, v)
+                if norm is not None:
+                    if path in absent or (path in eq and eq[path] != norm):
+                        conflicts.add(path)
+                    else:
+                        eq[path] = norm
+                continue
+
+            if v is True:
+                if path in absent:
+                    conflicts.add(path)
+                exists.add(path)
+            elif v is False:
+                if path in eq or path in exists or path in in_sets:
+                    conflicts.add(path)
+                absent.add(path)
+                eq.pop(path, None)
+                exists.discard(path)
+                in_sets.pop(path, None)
+            elif isinstance(v, list):
+                if len(v) == 0 or path in absent:
+                    conflicts.add(path)
+                    continue
+                exists.add(path)
+                norms = [_normalize_scalar(k, item) for item in v]
+                if any(item is None for item in norms):
+                    continue
+                allowed = frozenset(norms)
+                if path in in_sets:
+                    allowed = in_sets[path] & allowed
+                if not allowed or (path in eq and eq[path] not in allowed):
+                    conflicts.add(path)
+                elif len(allowed) == 1:
+                    eq[path] = next(iter(allowed))
+                    in_sets.pop(path, None)
+                else:
+                    in_sets[path] = allowed
+            else:
+                norm = _normalize_scalar(k, v)
+                if norm is None:
+                    continue
+                if (
+                    path in absent
+                    or (path in in_sets and norm not in in_sets[path])
+                    or (path in eq and eq[path] != norm)
+                ):
+                    conflicts.add(path)
+                else:
+                    eq[path] = norm
+
+        return _IdentityFilterState(
+            eq=eq,
+            exists_paths=frozenset(exists),
+            absent_paths=frozenset(absent),
+            in_sets=in_sets,
+            conflicts=frozenset(conflicts),
+        )
+
+
+def _format_es_timestamp_utc_ms(t: float) -> str:
+    """Format epoch milliseconds in UTC, preserving sub-second precision."""
+    dt = _EPOCH_UTC + timedelta(milliseconds=t)
+    if dt.microsecond:
+        return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _build_bucket_query(query, field, size):
@@ -344,12 +509,20 @@ class SearchContext:
         must_not: list | None = None,
         hidden=False,
         visible=True,
+        eq: dict[str, Any] | None = None,
+        _id_state: _IdentityFilterState | None = None,
     ):
         self._sumo = sumo
         self._must = must[:] if must is not None else []
         self._must_not = must_not[:] if must_not is not None else []
         self._visible = visible
         self._hidden = hidden
+        if _id_state is not None:
+            self._id_state = _id_state
+        elif eq is not None:
+            self._id_state = _IdentityFilterState(eq=dict(eq))
+        else:
+            self._id_state = _IdentityFilterState()
         self._field_values = {}
         self._field_values_and_counts = {}
         self._hits = None
@@ -1226,6 +1399,7 @@ class SearchContext:
             must_not=self._must_not,
             hidden=True,
             visible=False,
+            _id_state=self._id_state,
         )
 
     @property
@@ -1236,6 +1410,7 @@ class SearchContext:
             must_not=self._must_not,
             hidden=False,
             visible=True,
+            _id_state=self._id_state,
         )
 
     @property
@@ -1246,6 +1421,7 @@ class SearchContext:
             must_not=self._must_not,
             hidden=True,
             visible=True,
+            _id_state=self._id_state,
         )
 
     @property
@@ -1384,9 +1560,12 @@ class SearchContext:
     def filter(self, **kwargs) -> SearchContext:
         """Filter SearchContext"""
 
+        snapshotted = {
+            k: _snapshot_filter_value(k, v) for k, v in kwargs.items()
+        }
         must = self._must[:]
         must_not = self._must_not[:]
-        for k, v in kwargs.items():
+        for k, v in snapshotted.items():
             f = filters.get(k)
             if f is None:
                 raise ValueError(f"Don't know how to generate filter for {k}")
@@ -1402,6 +1581,7 @@ class SearchContext:
             must_not=must_not,
             hidden=self._hidden,
             visible=self._visible,
+            _id_state=self._id_state.updated(snapshotted),
         )
 
         if "has" in kwargs:
@@ -1423,6 +1603,361 @@ class SearchContext:
             )
 
         return sc
+
+    @staticmethod
+    def _kwarg_for_identity_path(path: str) -> str:
+        kwarg = _KWARG_FOR_PATH.get(path)
+        if kwarg is None:
+            raise StandardResultError(
+                f"Unsupported identity path {path!r} in this version of fmu-sumo."
+            )
+        return kwarg
+
+    def _resolve_standard_result_identities(
+        self, *, require_single_variant: bool
+    ) -> tuple[str, list[StandardResultIdentity]]:
+        from fmu.datamodels.fmu_results import get_standard_result_identities
+
+        state = self._id_state
+        if state.conflicts:
+            conflict_desc = ", ".join(
+                f"{p} (filter '{_KWARG_FOR_PATH.get(p, p)}')"
+                for p in sorted(state.conflicts)
+            )
+            raise StandardResultError(
+                f"Conflicting filter values for: {conflict_desc}."
+            )
+
+        name = state.eq.get("data.standard_result.name")
+        if name is None:
+            raise StandardResultError(
+                "No single standard_result filter set. "
+                "Narrow with .filter(standard_result='<name>') first."
+            )
+
+        try:
+            identities = get_standard_result_identities(name)
+        except ValueError as err:
+            raise StandardResultError(
+                f"Unknown standard result {name!r}."
+            ) from err
+
+        if not identities:
+            raise StandardResultError(
+                f"Strict identity is not yet defined for standard result {name!r}."
+            )
+
+        if "class" in state.absent_paths:
+            raise StandardResultError(
+                f"Filter 'cls=False' is incompatible with standard result {name!r}."
+            )
+
+        cls_filter = state.eq.get("class")
+        cls_allowed = state.in_sets.get("class")
+        candidates = [
+            identity
+            for identity in identities
+            if (
+                cls_filter is None or identity.object_class.value == cls_filter
+            )
+            and (
+                cls_allowed is None
+                or identity.object_class.value in cls_allowed
+            )
+        ]
+        if not candidates:
+            expected = [i.object_class.value for i in identities]
+            actual = (
+                cls_filter
+                if cls_filter is not None
+                else sorted(cls_allowed or ())
+            )
+            raise StandardResultError(
+                f"Class filter {actual!r} does not match standard result "
+                f"{name!r} (expected one of {expected})."
+            )
+        if require_single_variant and len(candidates) > 1:
+            classes = [i.object_class.value for i in candidates]
+            raise IncompleteStandardResultQueryError(
+                f"Standard result {name!r} spans multiple classes ({classes}); "
+                "narrow with .filter(cls=...) or e.g. .grids / .grid_properties."
+            )
+
+        for identity in candidates:
+            for required in identity.paths:
+                if required in state.absent_paths:
+                    kwarg = _KWARG_FOR_PATH.get(required, required)
+                    raise StandardResultError(
+                        f"Filter '{kwarg}=False' ({required}) is incompatible "
+                        f"with standard result {name!r}."
+                    )
+            for excluded in identity.excluded_paths:
+                if (
+                    excluded in state.eq
+                    or excluded in state.exists_paths
+                    or excluded in state.in_sets
+                ):
+                    kwarg = _KWARG_FOR_PATH.get(excluded, excluded)
+                    raise StandardResultError(
+                        f"Context or filter on '{kwarg}' ({excluded}) is "
+                        f"incompatible with standard result {name!r} "
+                        f"(scope={identity.scope.value})."
+                    )
+
+        return str(name), candidates
+
+    def _context_for_identity(
+        self, identity: StandardResultIdentity
+    ) -> SearchContext:
+        if self._id_state.eq.get("class") == identity.object_class.value:
+            sc = self
+        else:
+            sc = self.filter(cls=identity.object_class.value)
+        must_not = sc._must_not + [
+            {"exists": {"field": path}} for path in identity.excluded_paths
+        ]
+        return SearchContext(
+            sc._sumo,
+            must=sc._must,
+            must_not=must_not,
+            hidden=sc._hidden,
+            visible=sc._visible,
+            _id_state=sc._id_state,
+        )
+
+    def _prepare_single_standard_result(
+        self,
+    ) -> tuple[SearchContext, dict[str, Any]]:
+        name, candidates = self._resolve_standard_result_identities(
+            require_single_variant=True
+        )
+        identity = candidates[0]
+        state = self._id_state
+        missing: list[str] = []
+        searched: dict[str, Any] = {
+            "standard_result": name,
+            "cls": identity.object_class.value,
+        }
+        for path in identity.paths:
+            kwarg = self._kwarg_for_identity_path(path)
+            if path in state.eq:
+                searched[kwarg] = state.eq[path]
+            else:
+                missing.append(f"{path} (filter '{kwarg}')")
+        if missing:
+            hint = ", ".join(missing)
+            raise IncompleteStandardResultQueryError(
+                f"Standard result is not uniquely specified; missing: {hint}."
+            )
+        return self._context_for_identity(identity), searched
+
+    def _handle_single_standard_result_response(
+        self, res: dict[str, Any], searched: dict[str, Any]
+    ) -> objects.Document:
+        hits_block = res["hits"]
+        total_raw = hits_block["total"]
+        total = (
+            total_raw["value"] if isinstance(total_raw, dict) else total_raw
+        )
+        hits = hits_block["hits"]
+        if total == 0 or len(hits) == 0:
+            raise StandardResultNotFoundError(
+                f"No document found matching standard result identity {searched}."
+            )
+        if total > 1 or len(hits) > 1:
+            ids = [hit["_id"] for hit in hits]
+            raise MultipleStandardResultsError(
+                f"Expected 1 document for standard result identity {searched}, "
+                f"found {total} (sample IDs: {ids})."
+            )
+        return self._to_sumo(hits[0])
+
+    @property
+    def single_standard_result(self) -> objects.Document:
+        """Validate uniqueness filters for the active standard result and return its single document.
+
+        Note: Raw ``complex=`` filters are opaque to preflight validation.
+
+        Raises:
+            IncompleteStandardResultQueryError: If required identity filters are missing.
+            StandardResultNotFoundError: If no matching document exists.
+            MultipleStandardResultsError: If more than one document matches.
+            StandardResultError: If filters are conflicting or unsupported.
+        """
+        sc, searched = self._prepare_single_standard_result()
+        body = {
+            "query": sc._query,
+            "size": 2,
+            "_source": self._select,
+            "track_total_hits": True,
+        }
+        res = self._sumo.post("/search", json=body).json()
+        return self._handle_single_standard_result_response(res, searched)
+
+    @property
+    async def single_standard_result_async(self) -> objects.Document:
+        """Async version of :attr:`single_standard_result`."""
+        sc, searched = self._prepare_single_standard_result()
+        body = {
+            "query": sc._query,
+            "size": 2,
+            "_source": self._select,
+            "track_total_hits": True,
+        }
+        res = (await self._sumo.post_async("/search", json=body)).json()
+        return self._handle_single_standard_result_response(res, searched)
+
+    def _plan_standard_result_keys(
+        self,
+    ) -> list[tuple[SearchContext, dict[str, Any], list[dict[str, Any]]]]:
+        name, candidates = self._resolve_standard_result_identities(
+            require_single_variant=False
+        )
+        state = self._id_state
+        if "fmu.case.uuid" not in state.eq:
+            raise IncompleteStandardResultQueryError(
+                "standard_result_keys() requires a pinned case; narrow with "
+                ".filter(uuid=...) or start from a Case, Ensemble, or Realization."
+            )
+        plans: list[
+            tuple[SearchContext, dict[str, Any], list[dict[str, Any]]]
+        ] = []
+        for identity in candidates:
+            sc = self._context_for_identity(identity)
+            base_key: dict[str, Any] = {
+                "standard_result": name,
+                "cls": identity.object_class.value,
+            }
+            missing_kwargs: list[str] = []
+            for path in identity.paths:
+                kwarg = self._kwarg_for_identity_path(path)
+                if path in state.eq:
+                    base_key[kwarg] = state.eq[path]
+                else:
+                    missing_kwargs.append(kwarg)
+            sources = [
+                {k: {"terms": {"field": _ES_FIELD_FOR_KWARG[k]}}}
+                for k in missing_kwargs
+            ]
+            plans.append((sc, base_key, sources))
+        return plans
+
+    def standard_result_keys(self) -> list[dict[str, Any]]:
+        """List complete semantic filter dicts for all unique standard result instances in a case.
+
+        Requires a pinned case (e.g. ``case.filter(standard_result=...)`` or
+        ``exp.filter(uuid=..., standard_result=...)``). For cheaper projections
+        across realizations, use :meth:`distinct`.
+
+        Each returned dict includes all identity filter kwargs (including
+        ``standard_result`` and ``cls``) and can be unpacked into
+        ``exp.filter(**key).single_standard_result`` (using ``exp.hidden`` if
+        discovered on a hidden context).
+        """
+        results: list[dict[str, Any]] = []
+        for sc, base_key, sources in self._plan_standard_result_keys():
+            if not sources:
+                body = {
+                    "query": sc._query,
+                    "size": 1,
+                    "_source": False,
+                    "track_total_hits": False,
+                }
+                res = self._sumo.post("/search", json=body).json()
+                if res["hits"]["hits"]:
+                    results.append(base_key)
+            else:
+                for bucket in sc.get_composite_buckets(sources):
+                    formatted = self._format_distinct_key(bucket["key"])
+                    results.append({**base_key, **formatted})
+        return results
+
+    async def standard_result_keys_async(self) -> list[dict[str, Any]]:
+        """Async version of :meth:`standard_result_keys`."""
+        results: list[dict[str, Any]] = []
+        for sc, base_key, sources in self._plan_standard_result_keys():
+            if not sources:
+                body = {
+                    "query": sc._query,
+                    "size": 1,
+                    "_source": False,
+                    "track_total_hits": False,
+                }
+                res = (
+                    await self._sumo.post_async("/search", json=body)
+                ).json()
+                if res["hits"]["hits"]:
+                    results.append(base_key)
+            else:
+                for bucket in await sc.get_composite_buckets_async(sources):
+                    formatted = self._format_distinct_key(bucket["key"])
+                    results.append({**base_key, **formatted})
+        return results
+
+    def _build_distinct_sources(
+        self, fields: tuple[str, ...], *, include_missing: bool
+    ) -> list[dict[str, Any]]:
+        if not fields:
+            raise ValueError("At least one field name is required.")
+        if len(set(fields)) != len(fields):
+            raise ValueError(
+                f"Duplicate field names are not allowed: {fields}."
+            )
+        sources: list[dict[str, Any]] = []
+        for field_name in fields:
+            es_field = _ES_FIELD_FOR_KWARG.get(field_name)
+            if es_field is None:
+                valid = sorted(_ES_FIELD_FOR_KWARG)
+                raise ValueError(
+                    f"Unknown field {field_name!r}. Valid fields: {valid}."
+                )
+            terms_spec: dict[str, Any] = {"field": es_field}
+            if include_missing:
+                terms_spec["missing_bucket"] = True
+            sources.append({field_name: {"terms": terms_spec}})
+        return sources
+
+    @staticmethod
+    def _format_distinct_key(key: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: (
+                _format_es_timestamp_utc_ms(v)
+                if k in _DATE_KWARGS and isinstance(v, (int, float))
+                else v
+            )
+            for k, v in key.items()
+        }
+
+    def distinct(
+        self, *fields: str, include_missing: bool = False
+    ) -> list[dict[str, Any]]:
+        """List distinct observed combinations of ``fields`` via paginated composite aggregation.
+
+        Unlike :meth:`get_composite_agg` and :meth:`get_composite_buckets`, this
+        accepts filter keyword aliases (such as ``"name"``, ``"fluid_contact"``,
+        ``"stage"``, ``"t0"``, ``"t1"``). Note that ``"t0"`` and ``"t1"`` are
+        projection aliases only (use :class:`TimeFilter` to filter by time).
+
+        Example::
+
+            fcs.distinct("name", "fluid_contact")
+            timed.distinct("t0", "t1", include_missing=True)
+        """
+        sources = self._build_distinct_sources(
+            fields, include_missing=include_missing
+        )
+        buckets = self.get_composite_buckets(sources)
+        return [self._format_distinct_key(b["key"]) for b in buckets]
+
+    async def distinct_async(
+        self, *fields: str, include_missing: bool = False
+    ) -> list[dict[str, Any]]:
+        """Async version of :meth:`distinct`."""
+        sources = self._build_distinct_sources(
+            fields, include_missing=include_missing
+        )
+        buckets = await self.get_composite_buckets_async(sources)
+        return [self._format_distinct_key(b["key"]) for b in buckets]
 
     @property
     def surfaces(self) -> SearchContext:
@@ -2185,6 +2720,40 @@ class SearchContext:
         return await self.get_field_values_async(
             "data.standard_result.name.keyword"
         )
+
+    @property
+    def fluid_contacts(self) -> list[str]:
+        """List of unique fluid contact types."""
+        return self.get_field_values("data.fluid_contact.contact.keyword")
+
+    @property
+    async def fluid_contacts_async(self) -> list[str]:
+        """List of unique fluid contact types."""
+        return await self.get_field_values_async(
+            "data.fluid_contact.contact.keyword"
+        )
+
+    @property
+    def property_attributes(self) -> list[str]:
+        """List of unique property attributes."""
+        return self.get_field_values("data.property.attribute.keyword")
+
+    @property
+    async def property_attributes_async(self) -> list[str]:
+        """List of unique property attributes."""
+        return await self.get_field_values_async(
+            "data.property.attribute.keyword"
+        )
+
+    @property
+    def geometry_names(self) -> list[str]:
+        """List of unique linked geometry names."""
+        return self.get_field_values("data.geometry.name.keyword")
+
+    @property
+    async def geometry_names_async(self) -> list[str]:
+        """List of unique linked geometry names."""
+        return await self.get_field_values_async("data.geometry.name.keyword")
 
     @property
     def entities(self) -> list[str]:

@@ -19,7 +19,8 @@ classifiers = [
 ]
 dependencies = [
   "sumo-wrapper-python>=1.6.1",
-  "deprecation"
+  "deprecation",
+  "fmu-datamodels>=0.28.1",
 ]
 
 [project.urls]
